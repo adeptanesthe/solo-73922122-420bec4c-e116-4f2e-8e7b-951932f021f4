@@ -5,6 +5,14 @@ up to 10 synthetic payments (sender, nonce, fixed gas usage, per-gas fee cap and
 a deadline block 1..4).  The planner schedules the next four blocks and maximises
 how many payments land at or before their deadline.
 
+Senders
+-------
+A sender is either an Ethereum address (``0x`` followed by exactly 40 hex
+characters) or a plain alias.  Addresses are grouped case-insensitively, matching
+on-chain semantics where the mixed-case checksum is only an encoding hint; plain
+aliases stay case-sensitive.  The original spelling of every payment is kept and
+echoed back in the result.
+
 Rules modelled
 --------------
 * Per sender, scheduling starts at that sender's smallest supplied nonce and
@@ -32,6 +40,7 @@ Rules modelled
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -41,6 +50,22 @@ BLOCK_COUNT = 4
 MAX_TX = 10
 MAX_UINT256 = (1 << 256) - 1
 BASE_FEE_MAX_CHANGE_DENOMINATOR = 8
+
+# 0x + exactly 40 hex characters is an Ethereum address.  EIP-55 mixed case is
+# only a checksum encoding: the chain treats the two spellings as one account.
+_ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
+
+
+def sender_key(sender: str) -> str:
+    """Grouping key for a sender.
+
+    Addresses (0x + 40 hex) fold to lower case so checksum/upper/lower spellings
+    of the same account share one nonce chain.  Any other string is a plain
+    alias and remains case-sensitive.
+    """
+    if _ADDRESS_RE.match(sender):
+        return sender.lower()
+    return sender
 
 
 class PlanError(ValueError):
@@ -118,7 +143,9 @@ def parse_inputs(payload: dict) -> Tuple[int, int, List[Payment]]:
         raise PlanError(f"最多支持 {MAX_TX} 笔付款（收到 {len(raw_payments)} 笔）")
 
     payments: List[Payment] = []
-    seen: Dict[Tuple[str, int], int] = {}
+    # sender_key -> (row index, original spelling); addresses fold case, aliases
+    # do not, so duplicate detection matches the same grouping as nonce chains.
+    seen: Dict[str, Tuple[int, str]] = {}
     for i, raw in enumerate(raw_payments):
         if not isinstance(raw, dict):
             raise PlanError(f"第 {i + 1} 笔付款必须是对象")
@@ -132,13 +159,15 @@ def parse_inputs(payload: dict) -> Tuple[int, int, List[Payment]]:
         gas = _parse_int(raw.get("gas"), f"第 {i + 1} 笔付款的 Gas 用量", 1, MAX_UINT256)
         fee_cap = _parse_int(raw.get("fee_cap"), f"第 {i + 1} 笔付款的费率上限", 0, MAX_UINT256)
         deadline = _parse_int(raw.get("deadline"), f"第 {i + 1} 笔付款的截止块", 1, BLOCK_COUNT)
-        key = (sender, nonce)
-        if key in seen:
+        key = sender_key(sender)
+        dup_key = (key, nonce)
+        if dup_key in seen:
+            prev_i, prev_sender = seen[dup_key]
             raise PlanError(
-                f"第 {i + 1} 笔付款与第 {seen[key] + 1} 笔重复："
-                f"发送方 {sender} 的 nonce {nonce}"
+                f"同一发送方出现重号，整批退回：第 {prev_i + 1} 行（{prev_sender}）与"
+                f"第 {i + 1} 行（{sender}）的 nonce 均为 {nonce}"
             )
-        seen[key] = i
+        seen[dup_key] = (i, sender)
         payments.append(Payment(i, sender, nonce, gas, fee_cap, deadline))
     return base_fee, target_gas, payments
 
@@ -174,18 +203,25 @@ class _SenderChain:
     name: str
     txs: Tuple[Payment, ...]      # contiguous run starting at the minimum nonce
     blocked: Tuple[Payment, ...]  # supplied, but unreachable because of a gap
+    first_missing: Optional[int]  # first nonce absent from the contiguous run
 
 
 def _build_chains(payments: Sequence[Payment]) -> List[_SenderChain]:
+    # Group by sender_key: hex addresses ignore case, plain aliases do not.
     by_sender: Dict[str, List[Payment]] = {}
+    display_name: Dict[str, str] = {}
     for p in payments:
-        by_sender.setdefault(p.sender, []).append(p)
+        key = sender_key(p.sender)
+        by_sender.setdefault(key, []).append(p)
+        # Keep one stable original spelling for messages; first occurrence wins.
+        display_name.setdefault(key, p.sender)
     chains: List[_SenderChain] = []
-    for name in sorted(by_sender):
-        txs = sorted(by_sender[name], key=lambda p: p.nonce)
+    for key in sorted(by_sender):
+        txs = sorted(by_sender[key], key=lambda p: p.nonce)
         run: List[Payment] = []
         blocked: List[Payment] = []
         expected: Optional[int] = None
+        first_missing: Optional[int] = None
         for p in txs:
             if expected is None:
                 expected = p.nonce
@@ -193,8 +229,13 @@ def _build_chains(payments: Sequence[Payment]) -> List[_SenderChain]:
                 run.append(p)
                 expected += 1
             elif p.nonce > expected:
-                blocked.append(p)  # nonce gap: this and later nonces are stuck
-        chains.append(_SenderChain(name, tuple(run), tuple(blocked)))
+                # nonce gap: this and later nonces are stuck behind the gap.
+                if first_missing is None:
+                    first_missing = expected
+                blocked.append(p)
+        chains.append(
+            _SenderChain(display_name[key], tuple(run), tuple(blocked), first_missing)
+        )
     return chains
 
 
@@ -210,7 +251,7 @@ def _plan(
     """Exhaustive search; returns (block contents, maximum on-time count)."""
     gas_limit = 2 * target_gas
     chains = _build_chains(payments)
-    sender_pos = {ch.name: i for i, ch in enumerate(chains)}
+    sender_pos = {sender_key(ch.name): i for i, ch in enumerate(chains)}
     tx_by_index = {p.index: p for p in payments}
     chain_txs = [ch.txs for ch in chains]
 
@@ -255,7 +296,7 @@ def _plan(
         for contents, gas in block_options(counts, fee):
             new_counts = list(counts)
             for i in contents:
-                new_counts[sender_pos[tx_by_index[i].sender]] += 1
+                new_counts[sender_pos[sender_key(tx_by_index[i].sender)]] += 1
             nxt = next_base_fee(fee, gas, target_gas)
             sub_on, sub_total, sub_plan = rec(step + 1, tuple(new_counts), nxt)
             here = sum(1 for i in contents if step <= tx_by_index[i].deadline)
@@ -329,10 +370,13 @@ def unplaced_reason(
 ) -> str:
     """Best-effort explanation for a payment that was not scheduled."""
     p = payments[index]
-    chains = {ch.name: ch for ch in _build_chains(payments)}
-    chain = chains[p.sender]
+    chains = {sender_key(ch.name): ch for ch in _build_chains(payments)}
+    chain = chains[sender_key(p.sender)]
     if any(p.index == q.index for q in chain.blocked):
-        return "nonce 不连续：该发送方更小的 nonce 未提供，无法从最小 nonce 连续入块"
+        return (
+            f"nonce 缺号：发送方缺少 nonce {chain.first_missing}，"
+            f"该笔及其后付款均未入块（需从最小 nonce 连续入块）"
+        )
     if p.gas > 2 * target_gas:
         return f"Gas 用量 {p.gas} 超过单块上限 {2 * target_gas}"
     if all(b.base_fee > p.fee_cap for b in blocks):

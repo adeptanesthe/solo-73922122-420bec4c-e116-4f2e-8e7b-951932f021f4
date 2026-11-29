@@ -27,10 +27,14 @@ def make(rows):
 def reference_on_time(base_fee, target_gas, rows):
     pays = make(rows)
     gas_limit = 2 * target_gas
-    senders = sorted({p.sender for p in pays})
+    # Reference solver folds 0x+40hex addresses exactly like the planner.
+    senders = sorted({planner.sender_key(p.sender) for p in pays})
     chains = {}
     for s in senders:
-        txs = sorted([p for p in pays if p.sender == s], key=lambda p: p.nonce)
+        txs = sorted(
+            [p for p in pays if planner.sender_key(p.sender) == s],
+            key=lambda p: p.nonce,
+        )
         run, expect = [], None
         for p in txs:
             if expect is None:
@@ -266,14 +270,54 @@ class OptimalityTests(unittest.TestCase):
                 got, want, msg=f"base={base} target={target} rows={rows}"
             )
 
+    def test_random_address_case_variants_against_reference(self):
+        # Each logical sender is a hex address whose spelling is randomly cased
+        # per payment; both solvers must treat the variants as one account.
+        rng = random.Random(20261129 + 1)
+        for _ in range(200):
+            accounts = [
+                "0x" + "".join(rng.choice("0123456789abcdef") for _ in range(40))
+                for _ in range(rng.randint(1, 3))
+            ]
+
+            def spell(addr):
+                # Random upper/lower casing keeps it a valid 0x+40hex address.
+                return "0x" + "".join(
+                    rng.choice((ch.lower(), ch.upper())) for ch in addr[2:]
+                )
+
+            rows = []
+            for addr in accounts:
+                k = rng.randint(1, 3)
+                start = rng.randint(0, 3)
+                for n in range(start, start + k):
+                    if len(rows) >= 8:
+                        break
+                    rows.append(
+                        (spell(addr), n, rng.randint(1, 5), rng.randint(0, 12), rng.randint(1, 4))
+                    )
+            base = rng.randint(0, 12)
+            target = rng.choice([2, 3, 5, 8])
+            got = planner.plan(base, target, make(rows)).on_time_count
+            want = reference_on_time(base, target, rows)
+            self.assertEqual(
+                got, want, msg=f"base={base} target={target} rows={rows}"
+            )
+
     def test_reference_agrees_on_samples(self):
         here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         sdir = os.path.join(here, "samples")
+        # Samples that intentionally fail validation; no plan exists for them.
+        expected_rejections = {"07-casefold-duplicate-nonce.json"}
         for name in sorted(os.listdir(sdir)):
             if not name.endswith(".json"):
                 continue
             with open(os.path.join(sdir, name), encoding="utf-8") as fh:
                 data = json.load(fh)
+            if name in expected_rejections:
+                with self.assertRaises(planner.PlanError, msg=name):
+                    planner.parse_inputs(data)
+                continue
             base, target, pays = planner.parse_inputs(data)
             rows = [(p.sender, p.nonce, p.gas, p.fee_cap, p.deadline) for p in pays]
             res = planner.plan(base, target, pays)
@@ -317,6 +361,175 @@ class SampleExpectations(unittest.TestCase):
         self.assertEqual(out["on_time_count"], 3)
         labels = {x["label"]: x["status"] for x in out["not_on_time"]}
         self.assertEqual(labels, {"P3": "unplaced", "P4": "unplaced"})
+
+    def test_address_case_nonce_order(self):
+        # The mis-scheduling reproduction: high-fee nonce 1 must not overtake
+        # the unaffordable nonce 0, and both case spellings stay visible.
+        out = self._run("05-address-case-nonce-order.json")
+        self.assertEqual(out["on_time_count"], 2)
+        self.assertEqual(out["blocks"][0]["txs"], [])
+        order = [t["label"] for b in out["blocks"] for t in b["txs"]]
+        self.assertLess(order.index("P1"), order.index("P2"))
+        spellings = {t["label"]: t["sender"] for b in out["blocks"] for t in b["txs"]}
+        self.assertEqual(
+            spellings["P1"], "0xAbCdAbCdAbCdAbCdAbCdAbCdAbCdAbCdAbCdAbCd"
+        )
+        self.assertEqual(
+            spellings["P2"], "0xabcdabcdabcdabcdabcdabcdabcdabcdabcdabcd"
+        )
+
+    def test_huge_nonce_sample(self):
+        out = self._run("06-huge-nonce.json")
+        self.assertEqual(out["on_time_count"], 3)
+        nonces = [t["nonce"] for b in out["blocks"] for t in b["txs"]]
+        self.assertEqual(
+            nonces,
+            [
+                "1000000000000000000000000000007",
+                "1000000000000000000000000000008",
+                "1000000000000000000000000000009",
+            ],
+        )
+
+    def test_casefold_duplicate_sample_is_rejected(self):
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(
+            os.path.join(here, "samples", "07-casefold-duplicate-nonce.json"),
+            encoding="utf-8",
+        ) as fh:
+            data = json.load(fh)
+        with self.assertRaises(planner.PlanError) as ctx:
+            planner.parse_inputs(data)
+        msg = str(ctx.exception)
+        self.assertIn("第 1 行", msg)
+        self.assertIn("第 2 行", msg)
+
+
+class SenderAddressTests(unittest.TestCase):
+    """0x+40hex addresses ignore case; plain aliases stay case-sensitive."""
+
+    ADDR_MIXED = "0xAbCdAbCdAbCdAbCdAbCdAbCdAbCdAbCdAbCdAbCd"
+    ADDR_LOWER = "0xabcdabcdabcdabcdabcdabcdabcdabcdabcdabcd"
+    ADDR_UPPER = "0xABCDABCDABCDABCDABCDABCDABCDABCDABCDABCD"
+
+    def test_sender_key_folding(self):
+        self.assertEqual(
+            planner.sender_key(self.ADDR_MIXED),
+            planner.sender_key(self.ADDR_LOWER),
+        )
+        self.assertEqual(planner.sender_key(self.ADDR_MIXED), self.ADDR_LOWER)
+        # Plain aliases keep case.
+        self.assertNotEqual(planner.sender_key("Alice"), planner.sender_key("alice"))
+        # Near-matches are not addresses, hence stay case-sensitive aliases.
+        for not_addr in ("0x123", "0X" + "a" * 40, "0x" + "g" * 40, "vitalik.eth"):
+            self.assertEqual(planner.sender_key(not_addr), not_addr)
+
+    def test_case_variants_share_one_nonce_chain(self):
+        pays = make(
+            [
+                (self.ADDR_MIXED, 0, 10, 100, 4),
+                (self.ADDR_LOWER, 1, 10, 100, 4),
+                (self.ADDR_UPPER, 2, 10, 100, 4),
+            ]
+        )
+        chains = planner._build_chains(pays)
+        self.assertEqual(len(chains), 1)
+        self.assertEqual([p.nonce for p in chains[0].txs], [0, 1, 2])
+
+    def test_duplicate_nonce_case_variants_rejected_with_both_rows(self):
+        payload = {
+            "base_fee": 1,
+            "target_gas": 1,
+            "payments": [
+                {"sender": self.ADDR_UPPER, "nonce": 5, "gas": 1, "fee_cap": 1, "deadline": 1},
+                {"sender": self.ADDR_LOWER, "nonce": 5, "gas": 1, "fee_cap": 1, "deadline": 2},
+            ],
+        }
+        with self.assertRaises(planner.PlanError) as ctx:
+            planner.parse_inputs(payload)
+        msg = str(ctx.exception)
+        self.assertIn("第 1 行", msg)
+        self.assertIn("第 2 行", msg)
+        self.assertIn(self.ADDR_UPPER, msg)
+        self.assertIn(self.ADDR_LOWER, msg)
+        self.assertIn("5", msg)
+
+    def test_same_nonce_differently_cased_aliases_are_not_duplicates(self):
+        payload = {
+            "base_fee": 1,
+            "target_gas": 1,
+            "payments": [
+                {"sender": "Alice", "nonce": 1, "gas": 1, "fee_cap": 1, "deadline": 1},
+                {"sender": "alice", "nonce": 1, "gas": 1, "fee_cap": 1, "deadline": 1},
+            ],
+        }
+        _, _, pays = planner.parse_inputs(payload)
+        self.assertEqual(len(planner._build_chains(pays)), 2)
+
+    def test_high_fee_later_nonce_cannot_jump_the_queue(self):
+        # The reported mis-scheduling: with case-sensitive grouping the lower-case
+        # spelling looked like a second sender and its high-fee nonce 1 entered
+        # block 1 while the checksum-spelling nonce 0 was stuck on the base fee.
+        rows = [
+            (self.ADDR_MIXED, 0, 10, 50, 4),    # cannot afford base 60 at first
+            (self.ADDR_LOWER, 1, 10, 200, 1),   # high fee, urgent, but must wait
+            ("bob", 0, 10, 200, 4),
+        ]
+        res = planner.plan(60, 100, make(rows))
+        self.assertNotIn(1, res.blocks[0].tx_indices)
+        order = [i for b in res.blocks for i in b.tx_indices]
+        self.assertLess(order.index(0), order.index(1))
+        # Same-block order follows nonces even across the two spellings.
+        for b in res.blocks:
+            if 0 in b.tx_indices and 1 in b.tx_indices:
+                self.assertLess(b.tx_indices.index(0), b.tx_indices.index(1))
+
+    def test_original_sender_spelling_preserved_in_output(self):
+        pays = make(
+            [
+                (self.ADDR_MIXED, 0, 10, 100, 4),
+                (self.ADDR_LOWER, 1, 10, 100, 4),
+            ]
+        )
+        out = planner.result_to_dict(planner.plan(10, 100, pays), pays, 100)
+        spellings = {t["label"]: t["sender"] for b in out["blocks"] for t in b["txs"]}
+        self.assertEqual(spellings["P1"], self.ADDR_MIXED)
+        self.assertEqual(spellings["P2"], self.ADDR_LOWER)
+
+    def test_gap_reason_names_missing_nonce(self):
+        pays = make([(self.ADDR_MIXED, 3, 10, 100, 1), (self.ADDR_LOWER, 6, 10, 100, 1)])
+        res = planner.plan(10, 100, pays)
+        self.assertEqual(res.unplaced, [1])
+        out = planner.result_to_dict(res, pays, 100)
+        reason = out["not_on_time"][0]["reason"]
+        self.assertIn("nonce 4", reason)
+
+    def test_huge_nonce_int_and_decimal_string(self):
+        huge = 10**30 + 7  # far beyond JavaScript's safe integer range
+        payload = {
+            "base_fee": 10,
+            "target_gas": 100,
+            "payments": [
+                {"sender": self.ADDR_MIXED, "nonce": str(huge), "gas": 10, "fee_cap": 100, "deadline": 4},
+                {"sender": self.ADDR_LOWER, "nonce": huge + 1, "gas": 10, "fee_cap": 100, "deadline": 4},
+            ],
+        }
+        _, _, pays = planner.parse_inputs(payload)
+        self.assertEqual([p.nonce for p in pays], [huge, huge + 1])
+        chains = planner._build_chains(pays)
+        self.assertEqual([p.nonce for p in chains[0].txs], [huge, huge + 1])
+        out = planner.result_to_dict(planner.plan(10, 100, pays), pays, 100)
+        nonces = [t["nonce"] for b in out["blocks"] for t in b["txs"]]
+        self.assertEqual(nonces, [str(huge), str(huge + 1)])
+        self.assertTrue(all(isinstance(n, str) for n in nonces))
+
+    def test_non_wire_output_keeps_integer_types(self):
+        pays = make([(self.ADDR_MIXED, 0, 10, 100, 1)])
+        out = planner.result_to_dict(planner.plan(10, 100, pays), pays, 100, wire=False)
+        tx = out["blocks"][0]["txs"][0]
+        self.assertIsInstance(tx["nonce"], int)
+        self.assertIsInstance(tx["gas"], int)
+        self.assertIsInstance(out["blocks"][0]["base_fee"], int)
 
 
 class AppTests(unittest.TestCase):

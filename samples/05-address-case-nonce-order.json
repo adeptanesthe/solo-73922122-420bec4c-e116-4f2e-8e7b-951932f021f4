@@ -1,0 +1,9 @@
+{
+  "base_fee": 60,
+  "target_gas": 100,
+  "payments": [
+    {"sender": "0xAbCdAbCdAbCdAbCdAbCdAbCdAbCdAbCdAbCdAbCd", "nonce": 0, "gas": 10, "fee_cap": 50,  "deadline": 4},
+    {"sender": "0xabcdabcdabcdabcdabcdabcdabcdabcdabcdabcd", "nonce": 1, "gas": 10, "fee_cap": 200, "deadline": 1},
+    {"sender": "0xeF01eF01eF01eF01eF01eF01eF01eF01eF01eF01", "nonce": 0, "gas": 10, "fee_cap": 200, "deadline": 4}
+  ]
+}

@@ -1,6 +1,152 @@
 "use strict";
 
 const MAX_TX = 10;
+const JS_SAFE_INT = 9007199254740991; // 2^53 - 1
+
+/* ---------- precision-safe JSON parsing ----------
+ * Samples may encode nonce/wei amounts as JSON integers larger than
+ * Number.MAX_SAFE_INTEGER.  JSON.parse would round those silently, so we scan
+ * the raw text and convert integer literals outside the safe range to exact
+ * decimal strings (values inside the range stay real numbers, matching the
+ * existing API field types).  The grammar handled is the strict JSON subset
+ * produced by Python's json module.
+ */
+
+function safeJsonParse(text) {
+  let i = 0;
+  const n = text.length;
+
+  function skipWs() {
+    while (i < n && " \t\n\r".includes(text[i])) i += 1;
+  }
+
+  function parseValue() {
+    skipWs();
+    const c = text[i];
+    if (c === "{") return parseObject();
+    if (c === "[") return parseArray();
+    if (c === '"') return parseString();
+    if (c === "t" || c === "f") return parseBool();
+    if (c === "n") return parseNull();
+    return parseNumber();
+  }
+
+  function parseObject() {
+    const obj = {};
+    i += 1; // {
+    skipWs();
+    if (text[i] === "}") { i += 1; return obj; }
+    for (;;) {
+      skipWs();
+      const key = parseString();
+      skipWs();
+      if (text[i] !== ":") throw new SyntaxError("expected ':'");
+      i += 1;
+      obj[key] = parseValue();
+      skipWs();
+      if (text[i] === ",") { i += 1; continue; }
+      if (text[i] === "}") { i += 1; return obj; }
+      throw new SyntaxError("expected ',' or '}'");
+    }
+  }
+
+  function parseArray() {
+    const arr = [];
+    i += 1; // [
+    skipWs();
+    if (text[i] === "]") { i += 1; return arr; }
+    for (;;) {
+      arr.push(parseValue());
+      skipWs();
+      if (text[i] === ",") { i += 1; continue; }
+      if (text[i] === "]") { i += 1; return arr; }
+      throw new SyntaxError("expected ',' or ']'");
+    }
+  }
+
+  function parseString() {
+    if (text[i] !== '"') throw new SyntaxError("expected string");
+    let out = "";
+    i += 1;
+    while (i < n) {
+      const c = text[i];
+      if (c === '"') { i += 1; return out; }
+      if (c === "\\") {
+        const e = text[i + 1];
+        if (e === "u") {
+          out += String.fromCharCode(parseInt(text.slice(i + 2, i + 6), 16));
+          i += 6;
+        } else {
+          const map = { '"': '"', "\\": "\\", "/": "/", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t" };
+          if (!(e in map)) throw new SyntaxError("bad escape");
+          out += map[e];
+          i += 2;
+        }
+      } else {
+        out += c;
+        i += 1;
+      }
+    }
+    throw new SyntaxError("unterminated string");
+  }
+
+  function parseBool() {
+    if (text.startsWith("true", i)) { i += 4; return true; }
+    if (text.startsWith("false", i)) { i += 5; return false; }
+    throw new SyntaxError("bad literal");
+  }
+
+  function parseNull() {
+    if (text.startsWith("null", i)) { i += 4; return null; }
+    throw new SyntaxError("bad literal");
+  }
+
+  function parseNumber() {
+    const start = i;
+    if (text[i] === "-") i += 1;
+    if (!(text[i] >= "0" && text[i] <= "9")) throw new SyntaxError("bad number");
+    const intStart = i;
+    while (i < n && text[i] >= "0" && text[i] <= "9") i += 1;
+    if (text[intStart] === "0" && i - intStart > 1) throw new SyntaxError("leading zero");
+    let isFloat = false;
+    if (text[i] === ".") {
+      isFloat = true;
+      i += 1;
+      while (i < n && text[i] >= "0" && text[i] <= "9") i += 1;
+    }
+    if (text[i] === "e" || text[i] === "E") {
+      isFloat = true;
+      i += 1;
+      if (text[i] === "+" || text[i] === "-") i += 1;
+      while (i < n && text[i] >= "0" && text[i] <= "9") i += 1;
+    }
+    const raw = text.slice(start, i);
+    if (isFloat) return Number(raw);
+    // Pure integer literal: keep it exact.  Safe-range ints stay numbers so
+    // existing int-typed fields keep working; huge ints become decimal strings.
+    // Length <= 15 digits is always safe; 16+ digits need an exact range check.
+    if (raw.length <= 15 && !raw.startsWith("-")) return Number(raw);
+    const magnitude = BigInt(raw.startsWith("-") ? raw.slice(1) : raw);
+    if (magnitude <= BigInt(JS_SAFE_INT)) return Number(raw);
+    return raw;
+  }
+
+  const result = parseValue();
+  skipWs();
+  if (i !== n) throw new SyntaxError("trailing characters");
+  return result;
+}
+
+// Sum decimal strings / numbers that may exceed the JS safe range.
+function bigSum(values) {
+  let total = 0n;
+  for (const v of values) {
+    if (v === undefined || v === null || v === "") continue;
+    total += BigInt(String(v));
+  }
+  return total;
+}
+
 const el = {
   baseFee: document.getElementById("base-fee"),
   targetGas: document.getElementById("target-gas"),
@@ -145,7 +291,8 @@ async function loadSample(file) {
   try {
     const res = await fetch(`/api/samples/${encodeURIComponent(file)}`);
     if (!res.ok) throw new Error("样例载入失败");
-    const data = await res.json();
+    // safeJsonParse keeps huge JSON integer nonces exact instead of rounding.
+    const data = safeJsonParse(await res.text());
     loadIntoForm(data);
     el.footStatus.textContent = `已载入样例 ${file}`;
   } catch (err) {
@@ -188,7 +335,13 @@ async function runPlan() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    const data = await res.json().catch(() => ({ error: "服务器返回了无法解析的响应" }));
+    let data;
+    try {
+      data = safeJsonParse(await res.text());
+    } catch {
+      showError("服务器返回了无法解析的响应");
+      return;
+    }
     if (!res.ok) {
       showError(data.error || `请求失败（HTTP ${res.status}）`);
       return;
@@ -212,8 +365,7 @@ function renderResult(data) {
 
   const blocks = data.blocks || [];
   const notOnTime = data.not_on_time || [];
-  let totalGas = 0;
-  for (const b of blocks) totalGas += Number(b.gas_used);
+  const totalGas = bigSum(blocks.map((b) => b.gas_used));
 
   let html = "";
   html += `
@@ -223,14 +375,16 @@ function renderResult(data) {
         ${data.optimal ? '<span class="badge">已穷举验证最优</span>' : ""}
       </div>
       <div></div>
-      <div class="sub">4 块合计 Gas <b style="color:#cfd9e8">${big(data.blocks.reduce((a, b) => a + Number(b.gas_used), 0))}</b>
+      <div class="sub">4 块合计 Gas <b style="color:#cfd9e8">${big(totalGas.toString())}</b>
         · 未按期 <b style="color:#f3c26b">${notOnTime.length}</b> 笔</div>
     </div>`;
 
   for (const b of blocks) {
-    const used = Number(b.gas_used);
-    const limit = Number(b.gas_limit);
-    const pct = limit > 0 ? Math.min(100, (used / limit) * 100) : 0;
+    const used = BigInt(String(b.gas_used));
+    const limit = BigInt(String(b.gas_limit));
+    // Percentage in thousandths to keep integer precision for huge values.
+    const pct1000 = limit > 0n ? (used * 1000n) / limit : 0n;
+    const pct = Math.min(100, Number(pct1000) / 10);
     const full = used >= limit ? " full" : "";
     const empty = (b.txs || []).length === 0;
 

@@ -22,10 +22,20 @@ PORT=8000 python3 app.py
 
 - 首块基础费、Gas 目标：整数 wei/Gas。
 - 每笔付款：发送方、nonce、固定 Gas 用量、每单位 Gas 费率上限（wei/Gas）、截止块（1～4）。
-- 同一发送方从所填最小 nonce 起按连续编号入块；同块内也按「发送方 → nonce」顺序。
-  缺少某个 nonce 时，该缺号及其之后的 nonce 无法入块。
+- 发送方归组：
+  - `0x` 后接恰好 40 位十六进制字符的以太坊地址，归组时**忽略字母大小写**
+    （EIP-55 大小写只是校验和写法，链上视为同一账户）；
+  - 其他字符串视为普通别名，**区分大小写**；
+  - 结果页与接口响应保留每行发送方的原始写法。
+- 同一发送方出现重号（相同 nonce）时整批退回，错误信息指出冲突的两行；
+  不同发送方允许使用相同 nonce。
+- 同一发送方从所填最小 nonce 起按连续编号入块；同块内也按「发送方 → nonce」顺序，
+  前号排不进去时后号必须等待。缺少某个 nonce 时，该缺号及其之后的 nonce 无法入块，
+  列为未入块并注明缺失的 nonce 编号。
 - 每块 Gas 上限 = 2 × 目标 Gas；允许空块。
 - 只有费率上限 ≥ 本块基础费的交易才能入块。逾期付款仍可入块，以便接续 nonce。
+- nonce 与各 wei 数量支持 JSON 整数或十进制字符串；超过 JavaScript 安全整数
+  （2^53−1）的值在浏览器端按精确十进制文本处理，不会被四舍五入。
 - 基础费递推（整数 wei，向下取整）：
 
   ```
@@ -53,12 +63,19 @@ curl -s -X POST http://localhost:8000/api/plan \
 | `02-capacity.json` | 单块 Gas 容量紧张，互相挤占 | 5 / 6 |
 | `03-empty-first-block.json` | 首块基础费过高，先空块等基础费下降 | 2 / 3 |
 | `04-gap-and-oversize.json` | nonce 缺号 + 单笔超过块上限 | 3 / 5 |
+| `05-address-case-nonce-order.json` | 同一地址大小写两写法：高费率后号不得越过低费率前号（修复前会误排） | 2 / 3 |
+| `06-huge-nonce.json` | nonce 超出 JS 安全整数，JSON 整数与十进制字符串混填 | 3 / 3 |
+| `07-casefold-duplicate-nonce.json` | 地址大小写两写法同 nonce：整批退回并指出冲突两行（别名 `Alice`/`alice` 不算重号） | 退回 |
 
 ## API
 
-- `POST /api/plan`：请求体 `{"base_fee": int|str, "target_gas": int|str, "payments": [...]}`。
-  金额字段在响应中以十进制字符串返回（避免 JS 大整数精度丢失），计数与块号为整数。
-- `GET /api/samples/<file>`：读取样例。
+- `POST /api/plan`：请求体 `{"base_fee": int|str, "target_gas": int|str, "payments": [...]}`，
+  其中 nonce、gas、费率等数量字段既接受 JSON 整数也接受十进制字符串。
+  响应默认把 wei/gas/nonce 等数量字段以十进制字符串返回（避免 JS 大整数精度丢失），
+  计数与块号仍为整数；如需 Python 原生整数类型可在 `planner.result_to_dict(..., wire=False)`
+  中取得。
+- `GET /api/samples/<file>`：读取样例（原样返回，样例中的大整数为 JSON 整数；
+  页面使用精度安全的解析器载入，不会丢精度）。
 - `GET /healthz`：容器健康检查。
 
 ## 测试
